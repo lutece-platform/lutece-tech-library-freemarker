@@ -47,6 +47,12 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.nio.file.Files;
+import java.util.ArrayList;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import org.junit.jupiter.api.Test;
 
 
@@ -64,6 +70,7 @@ public class AbstractFreeMarkerTemplateServiceTest
     private static final String FILE_TEMPLATE_ESCAPING_HTML = "escaping.html";
     private static final String FILE_TEMPLATE_ESCAPING_JS = "escaping.js";
     private static final String FILE_AUTO_INCLUDE_WITH_INCLUDE = "auto_include_with_include.html";
+    private static final String FILE_AUTO_INCLUDE_TOGGLE = "auto_include_toggle.html";
     private static final String EXPECTED_1 = "expected1.html";
     private static final String EXPECTED_2 = "expected2.html";
     private static final String EXPECTED_3 = "expected3.html";
@@ -216,8 +223,101 @@ public class AbstractFreeMarkerTemplateServiceTest
 
     }
 
-    
-    
+
+    /**
+     * An auto-include added or removed while templates are processed on other threads (the activation of a commons
+     * library in the back office) never breaks their processing, and the auto-includes left in place stay applied.
+     *
+     * @throws Exception
+     *             if a template fails
+     */
+    @Test
+    public void testAutoIncludesChangedWhileProcessing( ) throws Exception
+    {
+        AbstractFreeMarkerTemplateService instance = getInstance( true );
+        instance.initConfig( Locale.US );
+        instance.addAutoInclude( FILE_AUTO_INCLUDE );
+        String strExpected = Files.readString( new File( PATH_TEMPLATES + EXPECTED_3 ).toPath( ) );
+
+        int nThreads = 4;
+        ExecutorService executor = Executors.newFixedThreadPool( nThreads + 1 );
+        AtomicBoolean bRunning = new AtomicBoolean( true );
+        try
+        {
+            List<Future<Integer>> listRenderers = new ArrayList<>( );
+            for ( int i = 0; i < nThreads; i++ )
+            {
+                listRenderers.add( executor.submit( ( ) -> {
+                    int nRendered = 0;
+                    while ( bRunning.get( ) )
+                    {
+                        assertEquals( strExpected, instance.loadTemplate( PATH_TEMPLATES, FILE_TEMPLATE_3, Locale.US, new HashMap<>( ) ).getHtml( ) );
+                        nRendered++;
+                    }
+                    return nRendered;
+                } ) );
+            }
+            Future<?> toggler = executor.submit( ( ) -> {
+                for ( int i = 0; i < 2000; i++ )
+                {
+                    instance.addAutoInclude( FILE_AUTO_INCLUDE_TOGGLE );
+                    instance.removeAutoInclude( FILE_AUTO_INCLUDE_TOGGLE );
+                }
+                return null;
+            } );
+            toggler.get( 60, TimeUnit.SECONDS );
+            bRunning.set( false );
+            for ( Future<Integer> renderer : listRenderers )
+            {
+                assertTrue( renderer.get( 60, TimeUnit.SECONDS ) > 0 );
+            }
+        }
+        finally
+        {
+            bRunning.set( false );
+            executor.shutdownNow( );
+        }
+        assertEquals( List.of( FILE_AUTO_INCLUDE ), new ArrayList<>( instance.getAutoIncludes( ) ) );
+    }
+
+    /**
+     * An auto-include added at run time is kept when the configurations are built again, and the list returned by
+     * getAutoIncludes follows the changes made after it was read (CommonsService reads it once, then removes and adds).
+     */
+    @Test
+    public void testAutoIncludesKeptAfterReset( )
+    {
+        AbstractFreeMarkerTemplateService instance = getInstance( true );
+        List<String> listAutoIncludes = instance.getAutoIncludes( );
+
+        instance.addAutoInclude( FILE_AUTO_INCLUDE );
+        assertTrue( listAutoIncludes.contains( FILE_AUTO_INCLUDE ) );
+
+        instance.resetConfiguration( );
+        HtmlTemplate result = instance.loadTemplate( PATH_TEMPLATES, FILE_TEMPLATE_3 );
+        assertEquals( "<!-- Freemarker Test Template -->'macro output'", result.getHtml( ).trim( ) );
+
+        instance.removeAutoInclude( FILE_AUTO_INCLUDE );
+        assertTrue( listAutoIncludes.isEmpty( ) );
+    }
+
+    /**
+     * An auto-import added at run time is kept when the configurations are built again, and removed on demand.
+     */
+    @Test
+    public void testAutoImportsKeptAfterReset( )
+    {
+        AbstractFreeMarkerTemplateService instance = getInstance( true );
+        instance.addAutoImport( "toggle", FILE_AUTO_INCLUDE_TOGGLE );
+        instance.resetConfiguration( );
+
+        assertEquals( "toggled macro output", instance.loadTemplateFromStringFtl( "<@toggle.toggledMacro />", Locale.US, new HashMap<>( ) ).getHtml( ) );
+        assertEquals( Map.of( "toggle", FILE_AUTO_INCLUDE_TOGGLE ), instance.getAutoImports( ) );
+
+        instance.removeAutoImport( "toggle" );
+        assertTrue( instance.getAutoImports( ).isEmpty( ) );
+    }
+
     /**
      * An implementation of the abstract class
      */
