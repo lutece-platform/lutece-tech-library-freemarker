@@ -39,12 +39,14 @@ import java.io.StringWriter;
 import java.io.UnsupportedEncodingException;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
-import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Map.Entry;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 
 import fr.paris.lutece.util.html.HtmlTemplate;
 import fr.paris.lutece.util.html.exception.LuteceFreemarkerException;
@@ -90,11 +92,17 @@ public abstract class AbstractFreeMarkerTemplateService implements IFreeMarkerTe
     private static final String CONSTANT_HASH_DIGEST = "MD5";
     
 
-    /** the list contains plugins specific macros */
-    private List<String> _listPluginsAutoIncludes = new ArrayList<>( );
-    private Map<String, String> _mapPluginsAutoImports = new HashMap<>( );
+    /**
+     * The auto-includes (core, plugins and commons macros) and auto-imports given to every configuration when it is
+     * built. A configuration is never changed once it is in use: FreeMarker iterates its auto-includes while it processes
+     * a template, so a change made on another thread breaks that processing (ConcurrentModificationException). A change
+     * is made here, then the configurations are built again; a template being processed keeps the configuration it
+     * started with.
+     */
+    private final CopyOnWriteArrayList<String> _listPluginsAutoIncludes = new CopyOnWriteArrayList<>( );
+    private final Map<String, String> _mapPluginsAutoImports = new ConcurrentHashMap<>( );
     private Map<String, Object> _mapSharedVariables = new HashMap<>( );
-    private Map<String, Configuration> _mapConfigurations = new HashMap<>( );
+    private volatile Map<String, Configuration> _mapConfigurations = new ConcurrentHashMap<>( );
     private String _strDefaultPath;
     private int _nTemplateUpdateDelay;
     /** HTML auto-escaping, on unless a caller that produces no HTML turns it off with setTemplateAutoEscape */
@@ -125,7 +133,7 @@ public abstract class AbstractFreeMarkerTemplateService implements IFreeMarkerTe
     @Override
     public void addPluginMacros( String strFileName )
     {
-        _listPluginsAutoIncludes.add( strFileName );
+        _listPluginsAutoIncludes.addIfAbsent( strFileName );
     }
 
     /**
@@ -134,7 +142,7 @@ public abstract class AbstractFreeMarkerTemplateService implements IFreeMarkerTe
     @Override
     public void addPluginAutoInclude( String strFileName )
     {
-        _listPluginsAutoIncludes.add( strFileName );
+        _listPluginsAutoIncludes.addIfAbsent( strFileName );
     }
 
     /**
@@ -261,7 +269,7 @@ public abstract class AbstractFreeMarkerTemplateService implements IFreeMarkerTe
     @Override
     public void resetConfiguration( )
     {
-        _mapConfigurations = new HashMap<>( );
+        _mapConfigurations = new ConcurrentHashMap<>( );
     }
 
     /**
@@ -300,6 +308,9 @@ public abstract class AbstractFreeMarkerTemplateService implements IFreeMarkerTe
      */
     private Configuration initConfig( String strPath, Locale locale )
     {
+        // the map is read before the configuration is built: when an auto-include or an auto-import changes meanwhile,
+        // the map is replaced after the change, so a configuration built from the former ones never lands in the new map
+        Map<String, Configuration> mapConfigurations = _mapConfigurations;
         try
         {
             Configuration cfg = buildConfiguration( locale );
@@ -322,7 +333,7 @@ public abstract class AbstractFreeMarkerTemplateService implements IFreeMarkerTe
            
             MultiTemplateLoader mtl = new MultiTemplateLoader( loaders );
             cfg.setTemplateLoader( mtl );          
-            _mapConfigurations.put( strPath, cfg );
+            mapConfigurations.put( strPath, cfg );
             return cfg;
         }
         catch( TemplateException | IOException e )
@@ -472,81 +483,79 @@ public abstract class AbstractFreeMarkerTemplateService implements IFreeMarkerTe
 
     /**
      * {@inheritDoc}
+     * <p>
+     * The list is read-only and follows the changes made after it was returned.
      */
     @Override
     public List<String> getAutoIncludes( )
     {
-        Configuration cfg = _mapConfigurations.get( _strDefaultPath );
-        if ( cfg == null )
-        {
-            cfg = initConfig( _strDefaultPath, Locale.getDefault( ) );
-        }
-        return cfg.getAutoIncludes( );
+        return Collections.unmodifiableList( _listPluginsAutoIncludes );
     }
 
     /**
      * {@inheritDoc}
+     * <p>
+     * The configurations are built again with it.
      */
     @Override
     public void addAutoInclude( String strFile )
     {
-        Configuration cfg = _mapConfigurations.get( _strDefaultPath );
-        if ( cfg != null )
+        if ( _listPluginsAutoIncludes.addIfAbsent( strFile ) )
         {
-            cfg.addAutoInclude( strFile );
+            resetConfiguration( );
         }
     }
 
     /**
      * {@inheritDoc}
+     * <p>
+     * The configurations are built again without it.
      */
     @Override
     public void removeAutoInclude( String strFile )
     {
-        Configuration cfg = _mapConfigurations.get( _strDefaultPath );
-        if ( cfg != null )
+        if ( _listPluginsAutoIncludes.remove( strFile ) )
         {
-            cfg.removeAutoInclude( strFile );
+            resetConfiguration( );
         }
     }
 
     /**
      * {@inheritDoc}
+     * <p>
+     * The map is read-only and follows the changes made after it was returned.
      */
     @Override
     public Map<String,String> getAutoImports( )
     {
-        Configuration cfg = _mapConfigurations.get( _strDefaultPath );
-        if ( cfg == null )
-        {
-            cfg = initConfig( _strDefaultPath, Locale.getDefault( ) );
-        }
-        return cfg.getAutoImports( );
+        return Collections.unmodifiableMap( _mapPluginsAutoImports );
     }
 
     /**
      * {@inheritDoc}
+     * <p>
+     * The configurations are built again with it.
      */
     @Override
     public void addAutoImport( String strNamespace, String strFile )
     {
-        Configuration cfg = _mapConfigurations.get( _strDefaultPath );
-        if ( cfg != null )
+        if ( !strFile.equals( _mapPluginsAutoImports.put( strNamespace, strFile ) ) )
         {
-            cfg.addAutoImport( strNamespace, strFile );
+            resetConfiguration( );
         }
     }
 
     /**
      * {@inheritDoc}
+     * <p>
+     * The configurations are built again without it.
      */
     @Override
     public void removeAutoImport( String strNamespace )
     {
-        Configuration cfg = _mapConfigurations.get( _strDefaultPath );
-        if ( cfg != null )
+        if ( _mapPluginsAutoImports.remove( strNamespace ) != null )
         {
-            cfg.removeAutoImport( strNamespace );
+            resetConfiguration( );
         }
     }
     
