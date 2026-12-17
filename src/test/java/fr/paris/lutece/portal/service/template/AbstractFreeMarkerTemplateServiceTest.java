@@ -47,7 +47,10 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.nio.file.Files;
+import java.util.ArrayList;
 import org.junit.jupiter.api.Test;
+
+import freemarker.template.TemplateMethodModelEx;
 
 
 /**
@@ -64,6 +67,8 @@ public class AbstractFreeMarkerTemplateServiceTest
     private static final String FILE_TEMPLATE_ESCAPING_HTML = "escaping.html";
     private static final String FILE_TEMPLATE_ESCAPING_JS = "escaping.js";
     private static final String FILE_AUTO_INCLUDE_WITH_INCLUDE = "auto_include_with_include.html";
+    private static final String FILE_AUTO_INCLUDE_TOGGLE = "auto_include_toggle.html";
+    private static final String FILE_AUTO_INCLUDE_CHANGE = "auto_include_change.html";
     private static final String EXPECTED_1 = "expected1.html";
     private static final String EXPECTED_2 = "expected2.html";
     private static final String EXPECTED_3 = "expected3.html";
@@ -216,8 +221,71 @@ public class AbstractFreeMarkerTemplateServiceTest
 
     }
 
-    
-    
+
+    /**
+     * An auto-include added while a template is processed (the activation of a commons library in the back office, on
+     * another thread in real life) never breaks that processing: the processing keeps the configuration it started with,
+     * and the next one sees the change. Deterministic: the change is made from inside the processing, by an auto-include
+     * that calls a method of the model, while FreeMarker is going through the list of the auto-includes.
+     */
+    @Test
+    public void testAutoIncludeAddedWhileProcessing( )
+    {
+        AbstractFreeMarkerTemplateService instance = getInstance( true );
+        instance.initConfig( Locale.US );
+        instance.addAutoInclude( FILE_AUTO_INCLUDE_CHANGE );
+        instance.addAutoInclude( FILE_AUTO_INCLUDE );
+        Map<String, Object> model = new HashMap<>( );
+        model.put( "changeAutoIncludes", (TemplateMethodModelEx) listArguments -> {
+            instance.addAutoInclude( FILE_AUTO_INCLUDE_TOGGLE );
+            return "";
+        } );
+
+        HtmlTemplate result = instance.loadTemplate( PATH_TEMPLATES, FILE_TEMPLATE_3, Locale.US, model );
+
+        assertEquals( "<!-- Freemarker Test Template -->'macro output'", result.getHtml( ).trim( ) );
+        assertEquals( List.of( FILE_AUTO_INCLUDE_CHANGE, FILE_AUTO_INCLUDE, FILE_AUTO_INCLUDE_TOGGLE ), new ArrayList<>( instance.getAutoIncludes( ) ) );
+        assertEquals( "toggled macro output", instance.loadTemplateFromStringFtl( "<@toggledMacro />", Locale.US, model ).getHtml( ) );
+    }
+
+    /**
+     * An auto-include added at run time is kept when the configurations are built again, and the list returned by
+     * getAutoIncludes follows the changes made after it was read (CommonsService reads it once, then removes and adds).
+     */
+    @Test
+    public void testAutoIncludesKeptAfterReset( )
+    {
+        AbstractFreeMarkerTemplateService instance = getInstance( true );
+        List<String> listAutoIncludes = instance.getAutoIncludes( );
+
+        instance.addAutoInclude( FILE_AUTO_INCLUDE );
+        assertTrue( listAutoIncludes.contains( FILE_AUTO_INCLUDE ) );
+
+        instance.resetConfiguration( );
+        HtmlTemplate result = instance.loadTemplate( PATH_TEMPLATES, FILE_TEMPLATE_3 );
+        assertEquals( "<!-- Freemarker Test Template -->'macro output'", result.getHtml( ).trim( ) );
+
+        instance.removeAutoInclude( FILE_AUTO_INCLUDE );
+        assertTrue( listAutoIncludes.isEmpty( ) );
+    }
+
+    /**
+     * An auto-import added at run time is kept when the configurations are built again, and removed on demand.
+     */
+    @Test
+    public void testAutoImportsKeptAfterReset( )
+    {
+        AbstractFreeMarkerTemplateService instance = getInstance( true );
+        instance.addAutoImport( "toggle", FILE_AUTO_INCLUDE_TOGGLE );
+        instance.resetConfiguration( );
+
+        assertEquals( "toggled macro output", instance.loadTemplateFromStringFtl( "<@toggle.toggledMacro />", Locale.US, new HashMap<>( ) ).getHtml( ) );
+        assertEquals( Map.of( "toggle", FILE_AUTO_INCLUDE_TOGGLE ), instance.getAutoImports( ) );
+
+        instance.removeAutoImport( "toggle" );
+        assertTrue( instance.getAutoImports( ).isEmpty( ) );
+    }
+
     /**
      * An implementation of the abstract class
      */
